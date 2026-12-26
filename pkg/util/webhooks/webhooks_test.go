@@ -17,14 +17,13 @@ package webhooks
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	agonesv1 "agones.dev/agones/pkg/apis/agones/v1"
-	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -81,10 +80,6 @@ func TestWebHookAddHandler(t *testing.T) {
 
 	for k, handles := range fixtures {
 		t.Run(k, func(t *testing.T) {
-
-			stop := make(chan struct{})
-			defer close(stop)
-
 			fixture := admissionv1.AdmissionReview{Request: &admissionv1.AdmissionRequest{
 				Kind:      metav1.GroupVersionKind{Kind: "kind", Group: "group", Version: "version"},
 				Operation: admissionv1.Create,
@@ -92,7 +87,6 @@ func TestWebHookAddHandler(t *testing.T) {
 
 			callCount := 0
 			mux := http.NewServeMux()
-			ts := httptest.NewUnstartedServer(mux)
 			wh := NewWebHook(mux)
 
 			for _, th := range handles.handlers {
@@ -104,24 +98,8 @@ func TestWebHookAddHandler(t *testing.T) {
 				})
 			}
 
-			ts.StartTLS()
-			defer ts.Close()
-
-			client := ts.Client()
-			url := ts.URL + "/test"
-
-			buf := &bytes.Buffer{}
-			err := json.NewEncoder(buf).Encode(fixture)
-			assert.Nil(t, err)
-
-			r, err := http.NewRequest("GET", url, buf)
-			assert.Nil(t, err)
-
-			resp, err := client.Do(r)
-			assert.Nil(t, err)
-			defer resp.Body.Close() // nolint: errcheck
-			assert.Equal(t, http.StatusOK, resp.StatusCode)
-
+			response := serveReview(t, mux, fixture)
+			assert.True(t, response.Allowed)
 			assert.Equal(t, handles.expected.count, callCount, "[%v] /test should have been called for %#v", k, handles)
 		})
 	}
@@ -130,100 +108,48 @@ func TestWebHookAddHandler(t *testing.T) {
 func TestWebHookFleetValidationHandler(t *testing.T) {
 	t.Parallel()
 
-	type testHandler struct {
-		gk schema.GroupKind
-		op admissionv1.Operation
-	}
-	type expected struct {
-		count int
-	}
-	fixtures := map[string]struct {
-		handlers []testHandler
-		expected expected
-	}{
-		"single, matching": {
-			handlers: []testHandler{{gk: schema.GroupKind{Group: "group", Kind: "fleet"}, op: admissionv1.Create}},
-			expected: expected{count: 1},
-		},
-	}
+	fixture := admissionv1.AdmissionReview{Request: &admissionv1.AdmissionRequest{
+		Kind:      metav1.GroupVersionKind{Kind: "Fleet", Group: "agones.dev", Version: "v1"},
+		Operation: admissionv1.Create,
+		Object: runtime.RawExtension{Raw: []byte(`{
+			"spec": {"template": {"spec": {"template": {"spec": {"containers": [{"name": false}]}}}}}
+		}`)},
+		UID: "1234",
+	}}
 
-	for k, handles := range fixtures {
-		t.Run(k, func(t *testing.T) {
-
-			stop := make(chan struct{})
-			defer close(stop)
-
-			raw := []byte(`{
-				"apiVersion": "agones.dev/v1",
-				"kind": "Fleet",
-				"spec": {
-					"replicas": 2,
-					"template": {
-						"spec": {
-							"template": {
-								"spec": {
-									"containers": [{
-										"image": "us-docker.pkg.dev/agones-images/examples/simple-game-server:0.14",
-										"name": false
-									}]
-								}
-							}
-						}
-					}
-				}
-			}`)
-			fixture := admissionv1.AdmissionReview{Request: &admissionv1.AdmissionRequest{
-				Kind:      metav1.GroupVersionKind{Kind: "fleet", Group: "group", Version: "version"},
-				Operation: admissionv1.Create,
-				Object: runtime.RawExtension{
-					Raw: raw,
-				},
-				UID: "1234"}}
-
-			callCount := 0
-			mux := http.NewServeMux()
-			ts := httptest.NewUnstartedServer(mux)
-			wh := NewWebHook(mux)
-
-			for _, th := range handles.handlers {
-				wh.AddHandler("/test", th.gk, th.op, func(review admissionv1.AdmissionReview) (admissionv1.AdmissionReview, error) {
-					fleet := &agonesv1.Fleet{}
-
-					callCount++
-					obj := review.Request.Object
-					err := json.Unmarshal(obj.Raw, fleet)
-					assert.NotNil(t, err)
-					if err != nil {
-						return review, errors.Wrapf(err, "error unmarshalling original Fleet json: %s", obj.Raw)
-					}
-					return review, nil
-				})
-			}
-
-			ts.StartTLS()
-			defer ts.Close()
-
-			client := ts.Client()
-			url := ts.URL + "/test"
-
-			buf := &bytes.Buffer{}
-			err := json.NewEncoder(buf).Encode(fixture)
-			assert.Nil(t, err)
-
-			r, err := http.NewRequest("GET", url, buf)
-			assert.Nil(t, err)
-
-			resp, err := client.Do(r)
-			assert.Nil(t, err)
-			defer resp.Body.Close() // nolint: errcheck
-			assert.Equal(t, http.StatusOK, resp.StatusCode)
-			body, err := io.ReadAll(resp.Body)
-			assert.Nil(t, err)
-
-			expected := "cannot unmarshal bool into Go struct field Container.spec.template.spec.template.spec.containers.name of type string"
-			assert.Contains(t, string(body), expected)
-
-			assert.Equal(t, handles.expected.count, callCount, "[%v] /test should have been called for %#v", k, handles)
+	var validationErr error
+	mux := http.NewServeMux()
+	wh := NewWebHook(mux)
+	wh.AddHandler("/test", schema.GroupKind{Group: "agones.dev", Kind: "Fleet"}, admissionv1.Create,
+		func(review admissionv1.AdmissionReview) (admissionv1.AdmissionReview, error) {
+			validationErr = json.Unmarshal(review.Request.Object.Raw, &agonesv1.Fleet{})
+			return review, validationErr
 		})
-	}
+
+	response := serveReview(t, mux, fixture)
+	var typeErr *json.UnmarshalTypeError
+	require.ErrorAs(t, validationErr, &typeErr)
+	assert.False(t, response.Allowed)
+	require.NotNil(t, response.Result)
+	assert.Equal(t, metav1.StatusFailure, response.Result.Status)
+	assert.Equal(t, metav1.StatusReasonInternalError, response.Result.Reason)
+	assert.Equal(t, validationErr.Error(), response.Result.Message)
+	require.NotNil(t, response.Result.Details)
+	require.Len(t, response.Result.Details.Causes, 1)
+	assert.Equal(t, validationErr.Error(), response.Result.Details.Causes[0].Message)
+}
+
+func serveReview(t *testing.T, mux *http.ServeMux, fixture admissionv1.AdmissionReview) *admissionv1.AdmissionResponse {
+	t.Helper()
+	var body bytes.Buffer
+	require.NoError(t, json.NewEncoder(&body).Encode(fixture))
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/test", &body))
+	require.Equal(t, http.StatusOK, recorder.Code)
+
+	var result admissionv1.AdmissionReview
+	require.NoError(t, json.NewDecoder(recorder.Body).Decode(&result))
+	require.NotNil(t, result.Response)
+	assert.Equal(t, fixture.Request.UID, result.Response.UID)
+	return result.Response
 }
