@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
@@ -34,7 +35,6 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 func TestLocal(t *testing.T) {
@@ -102,7 +102,7 @@ func TestLocalSDKWithGameServer(t *testing.T) {
 	e := &sdk.Empty{}
 
 	fixture := &agonesv1.GameServer{ObjectMeta: metav1.ObjectMeta{Name: "stuff"}}
-	path, err := gsToTmpFile(fixture.DeepCopy())
+	path, err := gsToTmpFile(t, fixture.DeepCopy())
 	assert.Nil(t, err)
 
 	l, err := NewLocalSDKServer(path, "")
@@ -125,7 +125,7 @@ func TestLocalSDKWithLogLevel(t *testing.T) {
 			SdkServer: agonesv1.SdkServer{LogLevel: "debug"},
 		},
 	}
-	path, err := gsToTmpFile(fixture.DeepCopy())
+	path, err := gsToTmpFile(t, fixture.DeepCopy())
 	assert.Nil(t, err)
 
 	l, err := NewLocalSDKServer(path, "test")
@@ -163,7 +163,7 @@ func TestLocalSDKServerSetLabel(t *testing.T) {
 		t.Run(k, func(t *testing.T) {
 			ctx := context.Background()
 			e := &sdk.Empty{}
-			path, err := gsToTmpFile(v.gs)
+			path, err := gsToTmpFile(t, v.gs)
 			assert.Nil(t, err)
 
 			l, err := NewLocalSDKServer(path, "")
@@ -179,18 +179,6 @@ func TestLocalSDKServerSetLabel(t *testing.T) {
 				assert.Nil(t, err)
 			}()
 			assertInitialWatchUpdate(t, stream)
-
-			// make sure length of l.updateObservers is at least 1
-			err = wait.PollImmediate(time.Second, 10*time.Second, func() (bool, error) {
-				ret := false
-				l.updateObservers.Range(func(_, _ interface{}) bool {
-					ret = true
-					return false
-				})
-
-				return ret, nil
-			})
-			assert.Nil(t, err)
 
 			_, err = l.SetLabel(ctx, kv)
 			assert.Nil(t, err)
@@ -231,7 +219,7 @@ func TestLocalSDKServerSetAnnotation(t *testing.T) {
 		t.Run(k, func(t *testing.T) {
 			ctx := context.Background()
 			e := &sdk.Empty{}
-			path, err := gsToTmpFile(v.gs)
+			path, err := gsToTmpFile(t, v.gs)
 			assert.Nil(t, err)
 
 			l, err := NewLocalSDKServer(path, "")
@@ -248,18 +236,6 @@ func TestLocalSDKServerSetAnnotation(t *testing.T) {
 				assert.Nil(t, err)
 			}()
 			assertInitialWatchUpdate(t, stream)
-
-			// make sure length of l.updateObservers is at least 1
-			err = wait.PollImmediate(time.Second, 10*time.Second, func() (bool, error) {
-				ret := false
-				l.updateObservers.Range(func(_, _ interface{}) bool {
-					ret = true
-					return false
-				})
-
-				return ret, nil
-			})
-			assert.Nil(t, err)
 
 			_, err = l.SetAnnotation(ctx, kv)
 			assert.Nil(t, err)
@@ -282,7 +258,7 @@ func TestLocalSDKServerWatchGameServer(t *testing.T) {
 	t.Parallel()
 
 	fixture := &agonesv1.GameServer{ObjectMeta: metav1.ObjectMeta{Name: "stuff"}}
-	path, err := gsToTmpFile(fixture)
+	path, err := gsToTmpFile(t, fixture)
 	assert.Nil(t, err)
 
 	e := &sdk.Empty{}
@@ -295,17 +271,6 @@ func TestLocalSDKServerWatchGameServer(t *testing.T) {
 		assert.Nil(t, err)
 	}()
 	assertInitialWatchUpdate(t, stream)
-
-	// wait for watching to begin
-	err = wait.Poll(time.Second, 10*time.Second, func() (bool, error) {
-		found := false
-		l.updateObservers.Range(func(_, _ interface{}) bool {
-			found = true
-			return false
-		})
-		return found, nil
-	})
-	assert.NoError(t, err)
 
 	assertNoWatchUpdate(t, stream)
 	fixture.ObjectMeta.Annotations = map[string]string{"foo": "bar"}
@@ -330,7 +295,7 @@ func TestLocalSDKServerPlayerCapacity(t *testing.T) {
 	fixture := &agonesv1.GameServer{ObjectMeta: metav1.ObjectMeta{Name: "stuff"}}
 
 	e := &alpha.Empty{}
-	path, err := gsToTmpFile(fixture)
+	path, err := gsToTmpFile(t, fixture)
 	assert.NoError(t, err)
 	l, err := NewLocalSDKServer(path, "")
 	assert.Nil(t, err)
@@ -341,17 +306,6 @@ func TestLocalSDKServerPlayerCapacity(t *testing.T) {
 		assert.Nil(t, err)
 	}()
 	assertInitialWatchUpdate(t, stream)
-
-	// wait for watching to begin
-	err = wait.Poll(time.Second, 10*time.Second, func() (bool, error) {
-		found := false
-		l.updateObservers.Range(func(_, _ interface{}) bool {
-			found = true
-			return false
-		})
-		return found, nil
-	})
-	assert.NoError(t, err)
 
 	c, err := l.GetPlayerCapacity(context.Background(), e)
 	assert.NoError(t, err)
@@ -415,10 +369,9 @@ func TestLocalSDKServerPlayerConnectAndDisconnectWithoutPlayerTracking(t *testin
 }
 
 func TestLocalSDKServerPlayerConnectAndDisconnect(t *testing.T) {
-	t.Parallel()
-
+	// Keep the feature gate fixed until all six isolated fixtures finish.
 	runtime.FeatureTestMutex.Lock()
-	defer runtime.FeatureTestMutex.Unlock()
+	t.Cleanup(runtime.FeatureTestMutex.Unlock)
 	assert.NoError(t, runtime.ParseFeatures(string(runtime.FeaturePlayerTracking)+"=true"))
 
 	gs := func() *agonesv1.GameServer {
@@ -471,10 +424,12 @@ func TestLocalSDKServerPlayerConnectAndDisconnect(t *testing.T) {
 		k := k
 		v := v
 		t.Run(k, func(t *testing.T) {
+			t.Parallel()
+
 			var l *LocalSDKServer
 			var err error
 			if v.useFile {
-				path, pathErr := gsToTmpFile(v.gs)
+				path, pathErr := gsToTmpFile(t, v.gs)
 				assert.NoError(t, pathErr)
 				l, err = NewLocalSDKServer(path, "")
 			} else {
@@ -489,17 +444,6 @@ func TestLocalSDKServerPlayerConnectAndDisconnect(t *testing.T) {
 				assert.Nil(t, err)
 			}()
 			assertInitialWatchUpdate(t, stream)
-
-			// wait for watching to begin
-			err = wait.Poll(time.Second, 10*time.Second, func() (bool, error) {
-				found := false
-				l.updateObservers.Range(func(_, _ interface{}) bool {
-					found = true
-					return false
-				})
-				return found, nil
-			})
-			assert.NoError(t, err)
 
 			if !v.useFile || v.gs == nil {
 				_, err := l.SetPlayerCapacity(context.Background(), &alpha.Count{
@@ -631,28 +575,10 @@ func TestLocalSDKServerGetCounter(t *testing.T) {
 		},
 	}
 
-	path, err := gsToTmpFile(fixture)
+	path, err := gsToTmpFile(t, fixture)
 	assert.NoError(t, err)
 	l, err := NewLocalSDKServer(path, "")
 	assert.Nil(t, err)
-
-	stream := newGameServerMockStream()
-	go func() {
-		err := l.WatchGameServer(&sdk.Empty{}, stream)
-		assert.Nil(t, err)
-	}()
-	assertInitialWatchUpdate(t, stream)
-
-	// wait for watching to begin
-	err = wait.Poll(time.Second, 10*time.Second, func() (bool, error) {
-		found := false
-		l.updateObservers.Range(func(_, _ interface{}) bool {
-			found = true
-			return false
-		})
-		return found, nil
-	})
-	assert.NoError(t, err)
 
 	counterRequest := alpha.GetCounterRequest{Name: name}
 	expected := &alpha.Counter{Name: name, Count: &count, Capacity: &capacity}
@@ -681,28 +607,10 @@ func TestLocalSDKServerUpdateCounter(t *testing.T) {
 		},
 	}
 
-	path, err := gsToTmpFile(fixture)
+	path, err := gsToTmpFile(t, fixture)
 	assert.NoError(t, err)
 	l, err := NewLocalSDKServer(path, "")
 	assert.Nil(t, err)
-
-	stream := newGameServerMockStream()
-	go func() {
-		err := l.WatchGameServer(&sdk.Empty{}, stream)
-		assert.Nil(t, err)
-	}()
-	assertInitialWatchUpdate(t, stream)
-
-	// wait for watching to begin
-	err = wait.Poll(time.Second, 10*time.Second, func() (bool, error) {
-		found := false
-		l.updateObservers.Range(func(_, _ interface{}) bool {
-			found = true
-			return false
-		})
-		return found, nil
-	})
-	assert.NoError(t, err)
 
 	// Check UpdateCounter only updates fields in the FieldMask
 	got, err := l.UpdateCounter(context.Background(), &alpha.UpdateCounterRequest{
@@ -826,14 +734,14 @@ func TestAlphaSDKConformanceFunctionality(t *testing.T) {
 
 }
 
-func gsToTmpFile(gs *agonesv1.GameServer) (string, error) {
-	file, err := os.CreateTemp(os.TempDir(), "gameserver-")
+func gsToTmpFile(t *testing.T, gs *agonesv1.GameServer) (string, error) {
+	t.Helper()
+	data, err := json.Marshal(gs)
 	if err != nil {
-		return file.Name(), err
+		return "", err
 	}
-
-	err = json.NewEncoder(file).Encode(gs)
-	return file.Name(), err
+	path := filepath.Join(t.TempDir(), "gameserver.json")
+	return path, os.WriteFile(path, data, 0600)
 }
 
 // assertWatchUpdate checks the values of an update message when a GameServer value has been changed
@@ -855,11 +763,11 @@ func assertNoWatchUpdate(t *testing.T, stream *gameServerMockStream) {
 	}
 }
 
-// assertInitialWatchUpdate checks that the initial GameServer state is sent immediately after WatchGameServer
+// WatchGameServer registers the observer before sending the initial state.
 func assertInitialWatchUpdate(t *testing.T, stream *gameServerMockStream) {
 	select {
 	case <-stream.msgs:
 	case <-time.After(time.Second):
-		assert.Fail(t, "timeout on receiving initial message")
+		t.Fatal("timeout on receiving initial message")
 	}
 }
