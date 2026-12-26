@@ -31,8 +31,6 @@ import (
 )
 
 func TestFindGameServerForAllocationPacked(t *testing.T) {
-	t.Parallel()
-
 	oneLabel := map[string]string{"role": "gameserver"}
 	twoLabels := map[string]string{"role": "gameserver", "preferred": "true"}
 
@@ -283,10 +281,7 @@ func TestFindGameServerForAllocationPacked(t *testing.T) {
 
 	for k, v := range fixtures {
 		t.Run(k, func(t *testing.T) {
-			runtime.FeatureTestMutex.Lock()
-			defer runtime.FeatureTestMutex.Unlock()
-			// we always set the feature flag in all these tests, so always process it.
-			require.NoError(t, runtime.ParseFeatures(v.features))
+			setAllocationFeatures(t, v.features)
 
 			gsa.ApplyDefaults()
 			_, ok := gsa.Validate()
