@@ -34,11 +34,16 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
-func TestAllocationCacheListSortedGameServers(t *testing.T) {
-	t.Parallel()
-	runtime.FeatureTestMutex.Lock()
-	defer runtime.FeatureTestMutex.Unlock()
+// Tests that change feature gates must run sequentially. Other allocators
+// read the gates both when they build their cache and when they select a server.
+func setAllocationFeatures(t *testing.T, features string) {
+	t.Helper()
+	previous := runtime.EncodeFeatures()
+	t.Cleanup(func() { require.NoError(t, runtime.ParseFeatures(previous)) })
+	require.NoError(t, runtime.ParseFeatures(features))
+}
 
+func TestAllocationCacheListSortedGameServers(t *testing.T) {
 	gs1 := agonesv1.GameServer{ObjectMeta: metav1.ObjectMeta{Name: "gs1", Namespace: defaultNs, UID: "1"}, Status: agonesv1.GameServerStatus{NodeName: "node1", State: agonesv1.GameServerStateReady}}
 	gs2 := agonesv1.GameServer{ObjectMeta: metav1.ObjectMeta{Name: "gs2", Namespace: defaultNs, UID: "2"}, Status: agonesv1.GameServerStatus{NodeName: "node2", State: agonesv1.GameServerStateReady}}
 	gs3 := agonesv1.GameServer{ObjectMeta: metav1.ObjectMeta{Name: "gs3", Namespace: defaultNs, UID: "3"}, Status: agonesv1.GameServerStatus{NodeName: "node1", State: agonesv1.GameServerStateAllocated}}
@@ -127,11 +132,7 @@ func TestAllocationCacheListSortedGameServers(t *testing.T) {
 		k := k
 		v := v
 		t.Run(k, func(t *testing.T) {
-			// deliberately not resetting the Feature state, to catch any possible unknown regressions with the
-			// new feature flags
-			if v.features != "" {
-				require.NoError(t, runtime.ParseFeatures(v.features))
-			}
+			setAllocationFeatures(t, v.features)
 
 			cache, m := newFakeAllocationCache()
 
@@ -159,101 +160,16 @@ func TestAllocationCacheListSortedGameServers(t *testing.T) {
 }
 
 func TestAllocatorRunCacheSyncFeatureStateAllocationFilter(t *testing.T) {
-	t.Parallel()
-
-	// TODO(markmandel): When this feature gets promoted to stable, replace test TestAllocatorRunCacheSync below with this test.
-	runtime.FeatureTestMutex.Lock()
-	defer runtime.FeatureTestMutex.Unlock()
-	require.NoError(t, runtime.ParseFeatures(string(runtime.FeatureStateAllocationFilter)+"=true"))
-
-	cache, m := newFakeAllocationCache()
-	gsWatch := watch.NewFake()
-
-	m.AgonesClient.AddWatchReactor("gameservers", k8stesting.DefaultWatchReactor(gsWatch, nil))
-
-	ctx, cancel := agtesting.StartInformers(m, cache.gameServerSynced)
-	defer cancel()
-
-	assertCacheEntries := func(expected int) {
-		count := 0
-		err := wait.PollImmediate(time.Second, 5*time.Second, func() (done bool, err error) {
-			count = 0
-			cache.cache.Range(func(key string, gs *agonesv1.GameServer) bool {
-				count++
-				return true
-			})
-
-			return count == expected, nil
-		})
-
-		assert.NoError(t, err, fmt.Sprintf("Should be %d values", expected))
-	}
-
-	go func() {
-		err := cache.Run(ctx)
-		assert.Nil(t, err)
-	}()
-
-	gs := agonesv1.GameServer{
-		ObjectMeta: metav1.ObjectMeta{Name: "gs1", Namespace: "default"},
-		Status:     agonesv1.GameServerStatus{State: agonesv1.GameServerStateStarting},
-	}
-
-	logrus.Info("adding ready game server")
-	gsWatch.Add(gs.DeepCopy())
-
-	assertCacheEntries(0)
-
-	gs.Status.State = agonesv1.GameServerStateReady
-	gsWatch.Modify(gs.DeepCopy())
-
-	assertCacheEntries(1)
-
-	// try again, should be no change
-	gs.Status.State = agonesv1.GameServerStateReady
-	gsWatch.Modify(gs.DeepCopy())
-
-	assertCacheEntries(1)
-
-	// now move it to Shutdown
-	gs.Status.State = agonesv1.GameServerStateShutdown
-	gsWatch.Modify(gs.DeepCopy())
-	assertCacheEntries(0)
-
-	// add it back in as Allocated
-	gs.Status.State = agonesv1.GameServerStateAllocated
-	gsWatch.Modify(gs.DeepCopy())
-	assertCacheEntries(1)
-
-	// now move it to Shutdown
-	gs.Status.State = agonesv1.GameServerStateShutdown
-	gsWatch.Modify(gs.DeepCopy())
-	assertCacheEntries(0)
-
-	// add back in ready gameserver
-	gs.Status.State = agonesv1.GameServerStateReady
-	gsWatch.Modify(gs.DeepCopy())
-	assertCacheEntries(1)
-
-	// update with deletion timestamp
-	n := metav1.Now()
-	deletedCopy := gs.DeepCopy()
-	deletedCopy.ObjectMeta.DeletionTimestamp = &n
-	gsWatch.Modify(deletedCopy)
-	assertCacheEntries(0)
-
-	// add back in ready gameserver
-	gs.Status.State = agonesv1.GameServerStateReady
-	gsWatch.Modify(gs.DeepCopy())
-	assertCacheEntries(1)
-
-	// now actually delete it
-	gsWatch.Delete(gs.DeepCopy())
-	assertCacheEntries(0)
+	testAllocatorCacheSync(t, true)
 }
 
 func TestAllocatorRunCacheSync(t *testing.T) {
-	t.Parallel()
+	testAllocatorCacheSync(t, false)
+}
+
+func testAllocatorCacheSync(t *testing.T, stateFilter bool) {
+	t.Helper()
+	setAllocationFeatures(t, fmt.Sprintf("%s=%t", runtime.FeatureStateAllocationFilter, stateFilter))
 
 	cache, m := newFakeAllocationCache()
 	gsWatch := watch.NewFake()
@@ -263,25 +179,14 @@ func TestAllocatorRunCacheSync(t *testing.T) {
 	ctx, cancel := agtesting.StartInformers(m, cache.gameServerSynced)
 	defer cancel()
 
+	require.NoError(t, cache.Run(ctx))
 	assertCacheEntries := func(expected int) {
-		count := 0
-		err := wait.PollImmediate(time.Second, 5*time.Second, func() (done bool, err error) {
-			count = 0
-			cache.cache.Range(func(key string, gs *agonesv1.GameServer) bool {
-				count++
-				return true
-			})
-
-			return count == expected, nil
+		t.Helper()
+		err := wait.PollImmediate(10*time.Millisecond, 5*time.Second, func() (bool, error) {
+			return cache.cache.Len() == expected, nil
 		})
-
-		assert.NoError(t, err, fmt.Sprintf("Should be %d values", expected))
+		require.NoError(t, err, "expected %d cached servers, got %d", expected, cache.cache.Len())
 	}
-
-	go func() {
-		err := cache.Run(ctx)
-		assert.Nil(t, err)
-	}()
 
 	gs := agonesv1.GameServer{
 		ObjectMeta: metav1.ObjectMeta{Name: "gs1", Namespace: "default"},
@@ -307,7 +212,22 @@ func TestAllocatorRunCacheSync(t *testing.T) {
 	// now move it to Shutdown
 	gs.Status.State = agonesv1.GameServerStateShutdown
 	gsWatch.Modify(gs.DeepCopy())
+	assertCacheEntries(0)
 
+	if !stateFilter {
+		// Start from a nonempty cache so the check waits for the Allocated event.
+		gs.Status.State = agonesv1.GameServerStateReady
+		gsWatch.Modify(gs.DeepCopy())
+		assertCacheEntries(1)
+	}
+
+	gs.Status.State = agonesv1.GameServerStateAllocated
+	gsWatch.Modify(gs.DeepCopy())
+	if stateFilter {
+		assertCacheEntries(1)
+		gs.Status.State = agonesv1.GameServerStateShutdown
+		gsWatch.Modify(gs.DeepCopy())
+	}
 	assertCacheEntries(0)
 
 	// add back in ready gameserver
