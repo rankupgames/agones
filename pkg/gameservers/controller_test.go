@@ -28,7 +28,6 @@ import (
 	agonesv1 "agones.dev/agones/pkg/apis/agones/v1"
 	"agones.dev/agones/pkg/cloudproduct/generic"
 	agtesting "agones.dev/agones/pkg/testing"
-	agruntime "agones.dev/agones/pkg/util/runtime"
 	"agones.dev/agones/pkg/util/webhooks"
 	"github.com/heptiolabs/healthcheck"
 	"github.com/mattbaird/jsonpatch"
@@ -97,7 +96,7 @@ func TestControllerSyncGameServer(t *testing.T) {
 				list, err := c.podLister.List(labels.Everything())
 				assert.NoError(t, err)
 				return len(list) == 1
-			}, 5*time.Second, time.Second)
+			}, 5*time.Second, 10*time.Millisecond)
 			return true, pod, nil
 		})
 		mocks.AgonesClient.AddReactor("list", "gameservers", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -127,7 +126,7 @@ func TestControllerSyncGameServer(t *testing.T) {
 			return true, gs, nil
 		})
 
-		ctx, cancel := agtesting.StartInformers(mocks, c.gameServerSynced)
+		ctx, cancel := agtesting.StartInformers(mocks, c.gameServerSynced, c.podSynced, c.nodeSynced)
 		defer cancel()
 
 		err := c.portAllocator.Run(ctx)
@@ -760,10 +759,6 @@ func TestControllerSyncGameServerPortAllocationState(t *testing.T) {
 
 func TestControllerSyncGameServerCreatingState(t *testing.T) {
 	t.Parallel()
-
-	// TODO: remove when "SafeToEvict" feature flag is removed.
-	agruntime.FeatureTestMutex.Lock()
-	defer agruntime.FeatureTestMutex.Unlock()
 
 	newFixture := func() *agonesv1.GameServer {
 		fixture := &agonesv1.GameServer{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
@@ -1660,7 +1655,7 @@ func TestControllerGameServerPod(t *testing.T) {
 			list, err := c.podLister.List(labels.Everything())
 			assert.NoError(t, err)
 			return len(list) == 1
-		}, 5*time.Second, time.Second)
+		}, 5*time.Second, 10*time.Millisecond)
 
 		pod2, err := c.gameServerPod(gs)
 		require.NoError(t, err)
@@ -1671,7 +1666,7 @@ func TestControllerGameServerPod(t *testing.T) {
 			list, err := c.podLister.List(labels.Everything())
 			assert.NoError(t, err)
 			return len(list) == 0
-		}, 5*time.Second, time.Second)
+		}, 5*time.Second, 10*time.Millisecond)
 		_, err = c.gameServerPod(gs)
 		assert.Error(t, err)
 		assert.True(t, k8serrors.IsNotFound(err))

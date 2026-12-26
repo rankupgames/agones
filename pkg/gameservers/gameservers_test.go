@@ -26,6 +26,14 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+func TestMain(m *testing.M) {
+	// Apply the controller defaults before any parallel test creates a GameServer.
+	if err := runtime.ParseFeatures(""); err != nil {
+		panic(err)
+	}
+	m.Run()
+}
+
 func TestIsGameServerPod(t *testing.T) {
 	t.Parallel()
 
@@ -49,7 +57,6 @@ func TestAddress(t *testing.T) {
 	fixture := map[string]struct {
 		node            *corev1.Node
 		expectedAddress string
-		featureFlags    string
 	}{
 		"node with external ip": {
 			node:            &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeFixtureName}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Address: "12.12.12.12", Type: corev1.NodeExternalIP}}}},
@@ -75,7 +82,7 @@ func TestAddress(t *testing.T) {
 				}}},
 			expectedAddress: "external.example.com",
 		},
-		"node with external and internal dns without feature flag": {
+		"external DNS takes precedence over IP addresses": {
 			node: &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: nodeFixtureName},
 				Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{
 					{Address: "external.example.com", Type: corev1.NodeExternalDNS},
@@ -87,17 +94,8 @@ func TestAddress(t *testing.T) {
 		},
 	}
 
-	dummyGS := &agonesv1.GameServer{}
-	dummyGS.Name = "some-gs"
-
-	runtime.FeatureTestMutex.Lock()
-	defer runtime.FeatureTestMutex.Unlock()
-
 	for name, fixture := range fixture {
 		t.Run(name, func(t *testing.T) {
-			err := runtime.ParseFeatures(fixture.featureFlags)
-			assert.NoError(t, err)
-
 			addr, err := address(fixture.node)
 			require.NoError(t, err)
 			assert.Equal(t, fixture.expectedAddress, addr)
