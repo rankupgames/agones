@@ -527,7 +527,7 @@ func (c *Allocator) ListenAndAllocate(ctx context.Context, updateWorkerCount int
 				continue
 			}
 
-			updateQueue <- response{request: req, gs: gs.DeepCopy(), err: nil}
+			updateQueue <- response{request: req, gs: gs, err: nil}
 
 		case <-ctx.Done():
 			return
@@ -553,13 +553,14 @@ func (c *Allocator) allocationUpdateWorkers(ctx context.Context, workerCount int
 			for {
 				select {
 				case res := <-updateQueue:
-					gs, err := c.applyAllocationToGameServer(ctx, res.request.gsa.Spec.MetaPatch, res.gs)
+					// Keep the selected server unchanged until the update succeeds.
+					gs, err := c.applyAllocationToGameServer(ctx, res.request.gsa.Spec.MetaPatch, res.gs.DeepCopy())
 					if err != nil {
 						if !k8serrors.IsConflict(errors.Cause(err)) {
 							// since we could not allocate, we should put it back
 							// but not if it's a conflict, as the cache is no longer up to date, and
 							// we should wait for it to get updated with fresh info.
-							c.allocationCache.AddGameServer(gs)
+							c.allocationCache.AddGameServer(res.gs)
 						}
 						res.err = errors.Wrap(err, "error updating allocated gameserver")
 					} else {

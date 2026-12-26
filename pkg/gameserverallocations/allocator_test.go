@@ -26,6 +26,7 @@ import (
 	multiclusterv1 "agones.dev/agones/pkg/apis/multicluster/v1"
 	"agones.dev/agones/pkg/gameservers"
 	agtesting "agones.dev/agones/pkg/testing"
+	"agones.dev/agones/pkg/util/runtime"
 	"github.com/heptiolabs/healthcheck"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
@@ -74,7 +75,7 @@ func TestAllocatorAllocate(t *testing.T) {
 
 	require.NoError(t, a.Run(ctx))
 	// wait for it to be up and running
-	err := wait.PollImmediate(time.Second, 10*time.Second, func() (done bool, err error) {
+	err := wait.PollImmediate(10*time.Millisecond, 10*time.Second, func() (done bool, err error) {
 		return a.allocationCache.workerqueue.RunCount() == 1, nil
 	})
 	assert.NoError(t, err)
@@ -153,7 +154,7 @@ func TestAllocatorAllocatePriority(t *testing.T) {
 
 		require.NoError(t, a.Run(ctx))
 		// wait for it to be up and running
-		err := wait.PollImmediate(time.Second, 10*time.Second, func() (done bool, err error) {
+		err := wait.PollImmediate(10*time.Millisecond, 10*time.Second, func() (done bool, err error) {
 			return a.allocationCache.workerqueue.RunCount() == 1, nil
 		})
 		assert.NoError(t, err)
@@ -290,6 +291,7 @@ func TestAllocationApplyAllocationError(t *testing.T) {
 }
 
 func TestAllocatorAllocateOnGameServerUpdateError(t *testing.T) {
+	setAllocationFeatures(t, string(runtime.FeatureStateAllocationFilter)+"=true")
 	a, m := newFakeAllocator()
 
 	_, gsList := defaultFixtures(4)
@@ -308,7 +310,7 @@ func TestAllocatorAllocateOnGameServerUpdateError(t *testing.T) {
 
 	require.NoError(t, a.Run(ctx))
 	// wait for it to be up and running
-	err := wait.PollImmediate(time.Second, 10*time.Second, func() (done bool, err error) {
+	err := wait.PollImmediate(10*time.Millisecond, 10*time.Second, func() (done bool, err error) {
 		return a.allocationCache.workerqueue.RunCount() == 1, nil
 	})
 	assert.NoError(t, err)
@@ -476,7 +478,9 @@ func TestControllerAllocationUpdateWorkers(t *testing.T) {
 			return true, gs, nil
 		})
 
-		updateQueue := a.allocationUpdateWorkers(context.Background(), 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		updateQueue := a.allocationUpdateWorkers(ctx, 1)
 
 		go func() {
 			updateQueue <- r
@@ -523,7 +527,9 @@ func TestControllerAllocationUpdateWorkers(t *testing.T) {
 		updated := false
 		gs1 := &agonesv1.GameServer{
 			ObjectMeta: metav1.ObjectMeta{Name: "gs1"},
+			Status:     agonesv1.GameServerStatus{State: agonesv1.GameServerStateReady},
 		}
+		original := gs1.DeepCopy()
 		key, err := cache.MetaNamespaceKeyFunc(gs1)
 		assert.NoError(t, err)
 
@@ -546,10 +552,12 @@ func TestControllerAllocationUpdateWorkers(t *testing.T) {
 			assert.Equal(t, gs1.ObjectMeta.Name, gs.ObjectMeta.Name)
 			assert.Equal(t, agonesv1.GameServerStateAllocated, gs.Status.State)
 
-			return true, gs, errors.New("something went wrong")
+			return true, nil, errors.New("something went wrong")
 		})
 
-		updateQueue := a.allocationUpdateWorkers(context.Background(), 1)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		updateQueue := a.allocationUpdateWorkers(ctx, 1)
 
 		go func() {
 			updateQueue <- r
@@ -559,13 +567,12 @@ func TestControllerAllocationUpdateWorkers(t *testing.T) {
 
 		assert.True(t, updated)
 		assert.EqualError(t, r.err, "error updating allocated gameserver: something went wrong")
-		assert.Equal(t, gs1, r.gs)
+		assert.Equal(t, original, r.gs)
 		agtesting.AssertNoEvent(t, m.FakeRecorder.Events)
 
-		var cached *agonesv1.GameServer
-		cached, ok = a.allocationCache.cache.Load(key)
-		assert.True(t, ok)
-		assert.Equal(t, gs1.ObjectMeta.Name, cached.ObjectMeta.Name)
+		cached, ok := a.allocationCache.cache.Load(key)
+		require.True(t, ok)
+		assert.Equal(t, original, cached)
 	})
 }
 
@@ -687,7 +694,7 @@ func newFakeAllocator() (*Allocator, agtesting.Mocks) {
 		NewAllocationCache(m.AgonesInformerFactory.Agones().V1().GameServers(), counter, healthcheck.NewHandler()),
 		time.Second,
 		5*time.Second,
-		500*time.Millisecond)
+		20*time.Millisecond)
 	a.recorder = m.FakeRecorder
 
 	return a, m
